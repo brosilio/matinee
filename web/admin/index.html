@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <script>
+    // Served as ".../admin" (try_files hands out the index without redirecting), this page's relative URLs would
+    // resolve one level up. Add the slash, keeping any path prefix (/matinee/admin) and query.
+    if (!location.pathname.endsWith('/')) location.replace(location.pathname + '/' + location.search + location.hash);
+  </script>
+  <title>matinee admin</title>
+  <link rel="stylesheet" href="admin.css">
+  <script type="module" src="admin.js"></script>
+</head>
+<body>
+  <div id="login">
+    <form>
+      <h1>matinee admin</h1>
+      <label>admin password <input id="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">log in</button>
+      <p class="err" role="alert"></p>
+    </form>
+  </div>
+
+  <main id="panel" hidden>
+    <header>
+      <h1>matinee admin</h1>
+      <span id="live" class="pill">…</span>
+      <span id="source" class="dim"></span>
+      <span class="spacer"></span>
+      <a href="../" target="_blank" rel="noopener">viewer page</a>
+      <button id="logout" type="button">log out</button>
+    </header>
+    <p id="flash" class="err" role="alert" hidden></p>
+
+    <section id="player">
+      <h2>play a video <span id="where" class="dim"></span></h2>
+      <form id="play-form">
+        <input id="url" placeholder="https://… or a file under play_root" autocomplete="off" required>
+        <input id="title" placeholder="title (optional)" autocomplete="off">
+        <input id="start" placeholder="from h:mm:ss" autocomplete="off" pattern="[0-9:.]*">
+        <button type="submit">play</button>
+      </form>
+      <div id="now">
+        <div id="now-title" class="dim">nothing playing</div>
+        <div id="transport">
+          <button id="pause" type="button">pause</button>
+          <button id="resume" type="button">resume</button>
+          <button id="stop" type="button">stop</button>
+          <span id="pos" class="time">0:00</span>
+          <input id="seek" type="range" min="0" max="0" step="1" value="0" aria-label="position" disabled>
+          <span id="dur" class="time">–</span>
+        </div>
+        <div id="player-error" class="err"></div>
+      </div>
+    </section>
+
+    <section id="room">
+      <h2>room</h2>
+      <form id="room-form">
+        <label>mode
+          <select id="mode"><option value="live">live</option><option value="sync">sync</option></select>
+        </label>
+        <label>delay (ms) <input id="delay" type="number" min="100" max="60000" step="100"></label>
+        <button type="submit">apply</button>
+        <button id="reset" type="button" hidden>back to the configured settings</button>
+        <span id="room-info" class="dim"></span>
+      </form>
+      <form id="say-form">
+        <input id="say" placeholder="announce something in chat" maxlength="300" autocomplete="off" required>
+        <button type="submit">say</button>
+      </form>
+    </section>
+
+    <section id="viewers">
+      <h2>viewers <span id="count" class="dim"></span></h2>
+      <table>
+        <thead><tr><th>nick</th><th>address</th><th>for</th><th>stream</th><th>dropped</th><th>buffer</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p id="streams" class="dim"></p>
+    </section>
+  </main>
+</body>
+</html>

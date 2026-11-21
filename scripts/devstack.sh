@@ -3,12 +3,14 @@
 # the example configs in conf/. For trying the web player, VRChat (HLS) and OBS against the real topology on one
 # machine (Linux, or WSL2 on Windows).
 #
-#   scripts/devstack.sh up [--publisher] [--encoder x264|vaapi]   build, generate certs and configs, start
+#   scripts/devstack.sh up [--publisher] [--encoder x264|vaapi] [--movies DIR]
+#                                                                   build, generate certs and configs, start
 #   scripts/devstack.sh down                                        stop everything this script started
 #   scripts/devstack.sh status                                      what's running, and the URLs
 #
 #   --publisher   also stream an ffmpeg test pattern into home (otherwise point OBS at it)
-#   --encoder     where home makes re-encodes: x264 (CPU, default) or vaapi (AMD/Intel GPU, native Linux)
+#   --encoder     where home makes re-encodes and plays videos: x264 (CPU, default) or vaapi (AMD/Intel GPU)
+#   --movies      home's play_root: local files the admin page can play (default: an empty folder in the state dir)
 #
 # Ports: cloud web/HLS 18080 (all interfaces), tunnel 18443, home RTMP 1935, home LAN web 18081.
 # State (certs, configs, logs, pids) lives in ${XDG_STATE_HOME:-~/.local/state}/matinee-devstack.
@@ -17,12 +19,14 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 state="${XDG_STATE_HOME:-$HOME/.local/state}/matinee-devstack"
 token="devstack-movie-night-0123"
+admin="devstack-admin"
 cmd=${1:-status}; shift || true
-publisher=0 encoder=x264
+publisher=0 encoder=x264 movies=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --publisher) publisher=1 ;;
     --encoder) encoder=$2; shift ;;
+    --movies) movies=$(cd "$2" && pwd); shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -54,6 +58,7 @@ status() {
   cat <<EOF
 
   web player     http://localhost:18080/          (password: popcorn)
+  admin page     http://localhost:18080/admin/    (password: $admin; plays videos at home)
   HLS / VRChat   http://localhost:18080/hls/$token/index.m3u8
   from the LAN   http://${ip:-<this-ip>}:18080/hls/$token/index.m3u8
   OBS            rtmp://${ip:-localhost}:1935/live   stream key: change-me
@@ -69,7 +74,7 @@ case "$cmd" in
   down) stop; exit 0 ;;
   status) status; exit 0 ;;
   up) ;;
-  *) echo "usage: $0 up [--publisher] [--encoder x264|vaapi] | down | status" >&2; exit 2 ;;
+  *) echo "usage: $0 up [--publisher] [--encoder x264|vaapi] [--movies DIR] | down | status" >&2; exit 2 ;;
 esac
 
 stop
@@ -92,7 +97,9 @@ if [[ ! -f "$state/home.crt" ]]; then
     done )
 fi
 
-# Configs: the repo's examples, pointed at this machine, with HLS on.
+[[ -n "$movies" ]] || { movies="$state/movies"; mkdir -p "$movies"; }
+
+# Configs: the repo's examples, pointed at this machine, with HLS and the admin page on.
 sed -e "s|include mime.types;|include $repo/conf/mime.types;|" \
     -e "s|/srv/matinee/web|$repo/web|" \
     -e "s|/etc/matinee/cloud|$state/cloud|g" \
@@ -107,6 +114,8 @@ sed -e "s|include mime.types;|include $repo/conf/mime.types;|" \
     -e "s|# hls_start 3s;|hls_start 3s;|" \
     -e "s|# hls_low   600k;|hls_low   600k;|" \
     -e "s|# location /hls/ { matinee_hls; }|location /hls/ { matinee_hls; }|" \
+    -e "s|# admin_password \"change-me-to-something-long\";|admin_password \"$admin\";|" \
+    -e "s|# location /admin/api/ { matinee_admin; }|location /admin/api/ { matinee_admin; }|" \
     "$repo/conf/cloud.conf" > "$state/cloud.conf"
 sed -e "s|include mime.types;|include $repo/conf/mime.types;|" \
     -e "s|/srv/matinee/web|$repo/web|" \
@@ -114,6 +123,8 @@ sed -e "s|include mime.types;|include $repo/conf/mime.types;|" \
     -e "s|connect stream.example.com:8443;|connect 127.0.0.1:18443; server_name localhost; trusted_certificate $state/ca.pem;|" \
     -e "s|listen 8080;|listen 18081;|" \
     -e "s|adapt_encoder      vaapi;|adapt_encoder      $encoder;|" \
+    -e "s|play_encoder  vaapi;|play_encoder  $encoder;|" \
+    -e "s|# play_root   /srv/movies;|play_root     $movies;|" \
     "$repo/conf/home.conf" > "$state/home.conf"
 
 for c in cloud home; do

@@ -32,8 +32,14 @@ namespace Matinee.Hosting;
 ///     adapt_audio_bitrate 64k;
 ///     adapt_preset       veryfast;   # x264 preset
 ///     adapt_args         ...;        # extra ffmpeg output arguments
+///
+///     admin_password     "secret";   # the admin API (matinee_admin)
+///     play               on;         # play files / URLs as the stream (needs ffmpeg)
+///     play_root          /srv/movies;
+///     play_bitrate       5m;
+///     play_height        1080;
 /// }
-/// http { server { location = /ws { matinee_ws; } } }
+/// http { server { location = /ws { matinee_ws; } location /admin/api/ { matinee_admin; } } }
 /// </code>
 /// A module instance belongs to one configuration build; the <see cref="Engine"/> outlives them all. The settings
 /// parsed here are applied to the engine by the host only once the whole build has succeeded.
@@ -45,7 +51,7 @@ public sealed class StreamModule(Engine engine) : IModule
 
     private StreamSettings _s = new();
     private bool _seenBlock;
-    private bool _uplinkEndpoint, _hlsEndpoint;
+    private bool _uplinkEndpoint, _hlsEndpoint, _adminEndpoint;
 
     public string Name => "matinee";
 
@@ -152,6 +158,59 @@ public sealed class StreamModule(Engine engine) : IModule
                 _hlsEndpoint = true;
             },
         });
+        r.AddDirective(new() { Name = "admin_password", Contexts = b, MinArgs = 1, MaxArgs = 1, Handler = i => _s = _s with { AdminPassword = NonEmpty(i, 0) } });
+        r.AddDirective(new()
+        {
+            Name = "matinee_admin", Contexts = [ContextKind.Location],
+            Handler = i =>
+            {
+                var c = i.Conf<LocationHandlerConf>();
+                if (c.Handler is not null) throw i.Error($"location already handled by {c.Owner}");
+                c.Handler = ctx => AdminApi.HandleAsync(ctx, engine);
+                c.Owner = Name;
+                _adminEndpoint = true;
+            },
+        });
+        r.AddDirective(new() { Name = "play", Contexts = b, MinArgs = 1, MaxArgs = 1, Handler = i => Play(p => p with { Enabled = i.Flag(0) }) });
+        r.AddDirective(new()
+        {
+            Name = "play_root", Contexts = b, MinArgs = 1, MaxArgs = 1,
+            Handler = i =>
+            {
+                var dir = NonEmpty(i, 0);
+                if (!Path.IsPathRooted(dir)) throw i.Error("must be an absolute path");
+                if (!Directory.Exists(dir)) throw i.Error($"no such directory \"{dir}\"");
+                Play(p => p with { Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)) });
+            },
+        });
+        r.AddDirective(new() { Name = "play_ffmpeg", Contexts = b, MinArgs = 1, MaxArgs = 1, Handler = i => Play(p => p with { Ffmpeg = NonEmpty(i, 0) }) });
+        r.AddDirective(new()
+        {
+            Name = "play_encoder", Contexts = b, MinArgs = 1, MaxArgs = 1,
+            Handler = i => Play(p => p with
+            {
+                Encoder = i.Args[0] switch
+                {
+                    "x264" => Media.AdaptEncoder.X264,
+                    "vaapi" => Media.AdaptEncoder.Vaapi,
+                    _ => throw i.Error("expected \"x264\" or \"vaapi\""),
+                },
+            }),
+        });
+        r.AddDirective(new() { Name = "play_vaapi_device", Contexts = b, MinArgs = 1, MaxArgs = 1, Handler = i => Play(p => p with { VaapiDevice = NonEmpty(i, 0) }) });
+        r.AddDirective(new() { Name = "play_bitrate", Contexts = b, MinArgs = 1, MaxArgs = 1, Handler = i => Play(p => p with { Kbps = Kbps(i, 300, 50_000) }) });
+        r.AddDirective(new() { Name = "play_height", Contexts = b, MinArgs = 1, MaxArgs = 1, Handler = i => Play(p => p with { Height = Range(i, i.Int(0), 144, 2160) }) });
+        r.AddDirective(new() { Name = "play_audio_bitrate", Contexts = b, MinArgs = 1, MaxArgs = 1, Handler = i => Play(p => p with { AudioKbps = Kbps(i, 32, 512) }) });
+        r.AddDirective(new()
+        {
+            Name = "play_preset", Contexts = b, MinArgs = 1, MaxArgs = 1,
+            Handler = i => Play(p => p with
+            {
+                Preset = i.Args[0] is "ultrafast" or "superfast" or "veryfast" or "faster" or "fast" or "medium" or "slow"
+                    ? i.Args[0] : throw i.Error("expected an x264 preset (ultrafast .. slow)"),
+            }),
+        });
+        r.AddDirective(new() { Name = "play_args", Contexts = b, MinArgs = 1, MaxArgs = 128, Handler = i => Play(p => p with { ExtraArgs = [.. i.Args] }) });
         r.AddDirective(new() { Name = "adapt_args", Contexts = b, MinArgs = 1, MaxArgs = 128, Handler = i => Adapt(a => a with { ExtraArgs = [.. i.Args] }) });
         r.AddDirective(new() { Name = "proxy_args", Contexts = b, MinArgs = 1, MaxArgs = 128, Handler = i => _s = _s with { ProxyArgs = [.. i.Args] } });
 
@@ -182,6 +241,11 @@ public sealed class StreamModule(Engine engine) : IModule
             setup.Log.Warn("matinee: hls has no hls_token, so anyone with the URL can watch (the password only guards the web player)");
         if (_s.Hls.Enabled && _s.Hls.StartOffsetMs + 1500 > _s.Hls.Window * 1000)
             throw new ConfigException("matinee: hls_start must leave room in hls_window (a segment is about 1 s)");
+        if (_adminEndpoint && _s.AdminPassword is null) throw new ConfigException("matinee: matinee_admin needs an admin_password");
+        if (_s.AdminPassword is { Length: < 12 }) setup.Log.Warn("matinee: admin_password is short; anyone who guesses it controls the room");
+        if (_s.Play.Enabled && _s.UplinkPull is not null)
+            throw new ConfigException("matinee: play belongs on the home instance (it plays there); the cloud forwards play requests to it");
+        if (_s.Play.Root is not null && !_s.Play.Enabled) setup.Log.Warn("matinee: play_root has no effect without \"play on\"");
         if (_s.Adapt.Enabled && _s.UplinkPull is null && _s.Adapt.BudgetKbps > 0)
             setup.Log.Warn("matinee: adapt_budget only applies to re-encodes made by an uplinked home instance");
     }
@@ -305,6 +369,8 @@ public sealed class StreamModule(Engine engine) : IModule
         System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(b), y);
         return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(x, y);
     }
+
+    private void Play(Func<Media.PlaySettings, Media.PlaySettings> change) => _s = _s with { Play = change(_s.Play) };
 
     private void Adapt(Func<Media.AdaptSettings, Media.AdaptSettings> change) => _s = _s with { Adapt = change(_s.Adapt) };
 

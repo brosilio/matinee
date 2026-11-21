@@ -157,6 +157,18 @@ internal sealed class UplinkServer
             case "ping":
                 Send(Json("pong", 0));
                 return;
+            case "play":
+            {
+                if (!PlayCommand.IsOp(c.Op)) return;
+                var cmd = new PlayCommand(c.Op!, c.Url, c.At, c.Title);
+                _ = Task.Run(async () =>
+                {
+                    var err = await _engine.LocalPlayAsync(cmd).ConfigureAwait(false);
+                    _log.Info("uplink: the cloud asked to " + cmd.Op, new("remote", _remote), new("error", err));
+                    _signal.Set();   // the player's state changed (or its error did): push it
+                });
+                return;
+            }
         }
     }
 
@@ -177,19 +189,43 @@ internal sealed class UplinkServer
     {
         var ct = _cts.Token;
         bool? live = null;
+        long generation = -1;
+        int playerVersion = -1;
+        double playerSentAt = double.NegativeInfinity;
         var outs = new List<Out>();
         try
         {
             while (!ct.IsCancellationRequested)
             {
                 var appended = Room.Ring.NextAppend;
-                bool nowLive = Room.Live;
-                if (live != nowLive)
+                var (nowLive, gen, note) = Room.LiveState();
+                if (live is null)
                 {
-                    using var j = JsonFrame.Start(live is null ? "welcome" : "live");
-                    j.W.WriteBoolean(live is null ? "live"u8 : "on"u8, nowLive);
+                    using var j = JsonFrame.Start("welcome");
+                    j.W.WriteBoolean("live"u8, nowLive);
                     await _stream.WriteAsync(j.Finish(), ct).ConfigureAwait(false);
-                    live = nowLive;
+                }
+                else if (gen != generation)
+                {
+                    // Missed an end and a restart in between (a seek): end silently first, so the cloud restarts too.
+                    if (live == nowLive) await _stream.WriteAsync(LiveFrame(!nowLive, ""), ct).ConfigureAwait(false);
+                    await _stream.WriteAsync(LiveFrame(nowLive, note), ct).ConfigureAwait(false);
+                }
+                live = nowLive;
+                generation = gen;
+
+                // The player: on every change, and every second while it plays (the position moves).
+                double now = Clock.NowMs;
+                int pv = _engine.LocalPlayerVersion;
+                var ps = _engine.LocalPlayer;
+                if (pv != playerVersion || (ps.State is "starting" or "playing" && now - playerSentAt >= 1000)
+                    || now - playerSentAt >= 10_000)
+                {
+                    using var j = JsonFrame.Start("player");
+                    ps.Write(j.W);
+                    await _stream.WriteAsync(j.Finish(), ct).ConfigureAwait(false);
+                    playerVersion = pv;
+                    playerSentAt = now;
                 }
                 while (_control.TryDequeue(out var c)) await _stream.WriteAsync(c, ct).ConfigureAwait(false);
 
@@ -221,6 +257,14 @@ internal sealed class UplinkServer
         {
             try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         }
+    }
+
+    private static byte[] LiveFrame(bool on, string? note)
+    {
+        using var j = JsonFrame.Start("live");
+        j.W.WriteBoolean("on"u8, on);
+        if (note is not null) j.W.WriteString("x"u8, note);
+        return j.Finish();
     }
 
     private MediaFrame? Next(Out o)

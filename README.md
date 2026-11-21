@@ -112,6 +112,18 @@ All stream settings live in one top-level `matinee` block:
 | `uplink_key value` | none | Home side: the key a cloud instance must present to `matinee_uplink`. |
 | `uplink_pull ws[s]://… key` | disabled | Cloud side: take the stream (and re-encodes) from a home instance instead of RTMP ingest. |
 | `matinee_uplink;` (location) | | Home side: the endpoint a cloud instance pulls from (usually behind `listen tunnel:…`). |
+| `admin_password value` | none | Password for the admin page and API. |
+| `matinee_admin;` (location) | | The admin API, conventionally `location /admin/api/` next to the page at `web/admin/`. |
+| `play on\|off` | `off` | Play video files and http(s) URLs as the stream, re-encoded by ffmpeg on this box (home, when uplinked). |
+| `play_root path` | none | Local files may be played from under this directory; without it, URLs only. |
+| `play_ffmpeg path` | `ffmpeg` | ffmpeg executable for playback. |
+| `play_encoder x264\|vaapi` | `x264` | Encode on the CPU, or on an AMD/Intel GPU through VAAPI. |
+| `play_vaapi_device path` | `/dev/dri/renderD128` | Which GPU VAAPI uses for playback. |
+| `play_bitrate kbps` | `5m` | Video bitrate of the played stream. |
+| `play_height n` | `1080` | Taller videos are scaled down to this. |
+| `play_audio_bitrate kbps` | `160k` | AAC bitrate. |
+| `play_preset name` | `veryfast` | x264 preset for playback. |
+| `play_args …` | none | Extra ffmpeg output arguments for playback. |
 
 Times use nginx-style suffixes such as `250ms`, `5s`, and `1m`. `SIGHUP` atomically reloads the httpgrl and stream
 settings; `SIGTERM`, `SIGINT`, and `SIGQUIT` perform a bounded graceful shutdown.
@@ -209,10 +221,89 @@ keyframe interval (0.5 s halves the spread, for a few percent more bitrate).
 Web and HLS viewers see the same moment when the room's `delay` matches: about `hls_start` plus half a segment
 (`delay 3500ms` with the defaults).
 
+## Admin page
+
+`web/admin/` is a small admin page for whoever runs the room. Set `admin_password` and add the API location:
+
+```nginx
+matinee {
+    admin_password "something-long-and-random";
+}
+# in the server block, next to the static client:
+location /admin/api/ { matinee_admin; }
+```
+
+Then open `https://stream.example.com/admin/`. It shows whether the stream is live and what feeds it, every viewer
+(address, how long they've been here, which stream they're on, how much video they're losing, how much they have
+buffered), and lets you:
+
+- **play, pause, seek, resume and stop a video** (see below);
+- **remove a viewer**, with a reason shown to them. Their client stops reconnecting and shows the reason; they can
+  take a seat again, so this is a "knock it off", not a ban (change the room password for that);
+- **switch the room between `live` and `sync`, or change its delay**, without editing the configuration. These stick
+  across `SIGHUP` reloads until you put them back to the configured settings (a restart forgets them);
+- **announce something** in chat as a system line.
+
+Logging in issues a token held in memory (a restart logs everyone out; changing `admin_password` too). Wrong
+passwords are answered after a second, one at a time, so guessing runs at about one try a second. The API is plain
+JSON, so it scripts easily:
+
+```sh
+api=https://stream.example.com/admin/api
+token=$(curl -s $api/login -d '{"password":"something-long-and-random"}' | jq -r .token)
+curl -s -H "Authorization: Bearer $token" $api/state | jq .player
+curl -s -H "Authorization: Bearer $token" $api/play -d '{"url":"https://example.com/movie.mp4","at":90}'
+curl -s -H "Authorization: Bearer $token" $api/pause -d '{}'
+```
+
+Endpoints: `POST login {password}`, `POST logout`, `GET state`, `POST play {url, at?, title?}`, `POST pause`,
+`POST resume`, `POST seek {at}`, `POST stop`, `POST kick {id, reason?}`, `POST say {text}`,
+`POST room {mode?, delay?}` or `{reset: true}`. Errors are `{"error": "…"}` with a 4xx status. When the page is
+hosted elsewhere, open it with `?api=https://stream.example.com/admin/api/`.
+
+## Playing videos
+
+With `play on`, the admin page can aim matinee at a video file or an http(s) URL instead of OBS. ffmpeg reads it in
+real time and re-encodes it into what every viewer can play (H.264 without B-frames, a keyframe a second, AAC
+48 kHz stereo), and the result goes to viewers, HLS and adaptive re-encodes exactly as OBS's stream would.
+
+```nginx
+matinee {
+    play         on;
+    play_root    /srv/movies;    # "Some Movie (1968).mkv" or "/srv/movies/Some Movie (1968).mkv"
+    play_encoder vaapi;          # or x264 on the CPU
+    play_bitrate 5m;
+}
+```
+
+- **Pausing** stops ffmpeg and remembers the position; viewers see "paused at 0:42:10". **Resuming** and **seeking**
+  start ffmpeg again at the position (a second or two to tune in, longer over a slow URL). Seeking needs a duration,
+  so a live URL can be played but not seeked.
+- When the video ends, the stream ends. If it fails part-way (say the URL's server goes away for longer than ffmpeg's
+  reconnects), the error shows on the admin page, and resume carries on from where it stopped.
+- **While a video holds the stream (playing or paused), RTMP publishers are refused**, so an OBS that keeps
+  reconnecting doesn't cut the movie off. Starting a video disconnects OBS; stop the video and OBS gets back in on its
+  next retry.
+- Local paths must be inside `play_root` (they're passed to ffmpeg as `file:` paths, with only the `file` protocol
+  allowed). URLs must be http(s), and ffmpeg may only use http, https, tcp, tls and crypto (AES-128 HLS) for them.
+  Query strings are kept out of the logs, so signed URLs don't leak.
+- `proxy_pass` (below) republishes only what arrives over RTMP, not played videos.
+
+**Two boxes:** turn `play` on at home, not on the cloud: the cloud's admin page forwards play requests up the uplink,
+home's ffmpeg fetches and encodes the video (on the GPU), and the result travels the uplink like OBS's stream.
+`conf/home.conf` does this. Two consequences of the cloud giving the orders: home's upload carries the movie, so
+the cloud's `adapt_budget` should leave room for `play_bitrate` plus re-encodes; and whoever controls the cloud
+box can make home fetch any http(s) URL (on your LAN too) and play any file under `play_root`. Leave `play_root`
+out, or point it only at the movies, if that matters to you.
+
+On a single small box (like `conf/behind-proxy.conf`'s), leave `play` off: re-encoding a movie in real time needs
+more than one CPU core.
+
 ## Local test stack
 
 `scripts/devstack.sh up` runs the whole two-box topology on one machine: a home and a cloud instance from the example
-configs, joined by a real httpgrl tunnel (throwaway certificates), with HLS on. `--publisher` adds an ffmpeg test
+configs, joined by a real httpgrl tunnel (throwaway certificates), with HLS and the admin page on (`--movies DIR`
+sets what home may play). `--publisher` adds an ffmpeg test
 pattern; otherwise point OBS at it. It prints the URLs (including the LAN address) and `down` stops it all.
 
 ```sh

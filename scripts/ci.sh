@@ -24,6 +24,7 @@ if command -v node >/dev/null 2>&1; then
   node --check web/js/conn.js
   node --check web/js/chat.js
   node --check web/js/main.js
+  node --check web/admin/admin.js
   node --experimental-default-type=module tests/web/player-smoke.mjs
 fi
 

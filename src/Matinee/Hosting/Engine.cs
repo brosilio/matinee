@@ -29,29 +29,132 @@ public sealed class Engine : IRtmpHandler, IAsyncDisposable
     private bool _disposed;
 
     public Room.Room Room { get; }
+    /// <summary>The settings in force: the configuration's, with any admin overrides on top.</summary>
     public StreamSettings Settings { get; private set; }
+    /// <summary>The settings as configured (before admin overrides).</summary>
+    private StreamSettings _configured;
+    private Overrides _overrides;
+    private readonly LocalPlayback _local;
+
+    /// <summary>Admin logins (they survive reloads).</summary>
+    internal AdminSessions Admin { get; } = new();
+    public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
+
+    /// <summary>Runtime changes an admin made to the room, kept across configuration reloads until reset.</summary>
+    public readonly record struct Overrides(StreamMode? Mode, int? DelayMs)
+    {
+        public bool Any => Mode is not null || DelayMs is not null;
+        public StreamSettings On(StreamSettings s) => s with { Mode = Mode ?? s.Mode, DelayMs = DelayMs ?? s.DelayMs };
+    }
 
     public Engine(StreamSettings settings, ILogger log)
     {
         _log = log;
-        Settings = settings;
+        Settings = _configured = settings;
         Room = new Room.Room(settings, log);
+        _local = new LocalPlayback(Room, () => Settings.Play, TakeOver, log);
     }
 
-    public System.Net.IPEndPoint? IngestEndPoint => _rtmp?.EndPoint;
+    public Overrides CurrentOverrides => _overrides;
 
-    /// <summary>Apply settings: at startup, and after each successful reload.</summary>
-    public async Task ApplyAsync(StreamSettings s)
+    /// <summary>Change (or, with null, clear) the admin overrides. Returns null, or why not.</summary>
+    public async Task<string?> OverrideAsync(Overrides o)
     {
         await _lifetime.WaitAsync().ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            var s = o.On(_configured);
+            if (s.DelayMs > s.MaxDelayMs) return $"delay can't exceed max_delay ({s.MaxDelayMs} ms)";
+            _overrides = o;
+            Settings = s;
+            Room.Apply(s);
+            _log.Info("admin: room settings", new("mode", s.Mode.ToString()), new("delay_ms", (long)s.DelayMs));
+            return null;
+        }
+        finally { _lifetime.Release(); }
+    }
+
+    // ---- Playback ----
+
+    /// <summary>The player: here, or (on a cloud instance) the home instance's.</summary>
+    public PlayerState Player => _uplink is { } u ? u.Player : LocalPlayer;
+
+    /// <summary>This box's player, with what feeds the stream here.</summary>
+    internal PlayerState LocalPlayer => _local.State with { Source = LocalSource };
+
+    internal int LocalPlayerVersion => _local.Version;
+
+    /// <summary>
+    /// Play, pause, seek...: here, or forwarded to home when this is an uplinked cloud instance (home's answer then
+    /// arrives in <see cref="Player"/>). Returns null, or why it couldn't be done.
+    /// </summary>
+    public Task<string?> PlayAsync(PlayCommand c) => _uplink is { } u ? Task.FromResult(u.Play(c)) : LocalPlayAsync(c);
+
+    internal Task<string?> LocalPlayAsync(PlayCommand c) => _local.CommandAsync(c);
+
+    /// <summary>What feeds this box: <c>uplink</c>, <c>file</c>, <c>rtmp</c> or <c>none</c>.</summary>
+    public string Source => _uplink is not null ? "uplink" : LocalSource;
+
+    private string LocalSource
+    {
+        get
+        {
+            if (_local.Active) return "file";
+            lock (_lock) return _publisher is not null ? "rtmp" : "none";
+        }
+    }
+
+    /// <summary>The RTMP publisher's address, if one is publishing.</summary>
+    public string? PublisherRemote { get { lock (_lock) return _publisher?.Remote; } }
+
+    /// <summary>Cloud side: the uplink URL (without secrets) and whether it's connected; null when not uplinked.</summary>
+    public (string Url, bool Connected)? Uplink => _uplink is { } u ? (u.RedactedUrl, u.Connected) : null;
+
+    /// <summary>A file starts playing: the RTMP publisher, if any, gives up the stream.</summary>
+    private void TakeOver()
+    {
+        RtmpSession? previous;
+        FfmpegRelay? relay;
+        lock (_lock)
+        {
+            previous = _publisher;
+            relay = _relay;
+            _publisher = null;
+            _ingest = null;
+            _relay = null;
+        }
+        if (relay is not null) QueueRelayCleanup(relay, graceful: false);
+        if (previous is not null)
+        {
+            _log.Info("ingest: a file is playing; disconnecting the publisher", new LogField("remote", previous.Remote));
+            previous.Abort?.Invoke();
+        }
+    }
+
+    public System.Net.IPEndPoint? IngestEndPoint => _rtmp?.EndPoint;
+
+    /// <summary>Apply settings: at startup, and after each successful reload.</summary>
+    public async Task ApplyAsync(StreamSettings configured)
+    {
+        await _lifetime.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _configured = configured;
+            var s = _overrides.On(configured);
+            if (s.DelayMs > s.MaxDelayMs)
+            {
+                _log.Warn("admin: the configured max_delay is below the delay override; dropping the override");
+                _overrides = _overrides with { DelayMs = null };
+                s = _overrides.On(configured);
+            }
             var old = Settings;
             bool proxyChanged = old.ProxyPass != s.ProxyPass || old.ProxyFfmpeg != s.ProxyFfmpeg ||
                 !old.ProxyArgs.AsSpan().SequenceEqual(s.ProxyArgs);
             Settings = s;
             Room.Apply(s);
+            if (old.Play.Enabled && !s.Play.Enabled) await _local.DisabledAsync().ConfigureAwait(false);
             if (s.Hls.Enabled && _hls is null) _hls = new Hls(Room, s.Hls, _log);
             else if (!s.Hls.Enabled && _hls is not null) { await _hls.DisposeAsync().ConfigureAwait(false); _hls = null; }
             if (_hls is not null) _hls.Settings = s.Hls;
@@ -96,6 +199,11 @@ public sealed class Engine : IRtmpHandler, IAsyncDisposable
     public bool OnPublish(RtmpSession session, string app, string streamName)
     {
         if (!KeyMatches(streamName)) return false;
+        if (_local.Active)
+        {
+            _log.Info("ingest: refusing the publisher while a file is playing", new LogField("remote", session.Remote));
+            return false;
+        }
         FfmpegRelay? relay = null;
         if (Settings.ProxyPass is not null)
         {
@@ -110,6 +218,11 @@ public sealed class Engine : IRtmpHandler, IAsyncDisposable
         FfmpegRelay? previousRelay;
         lock (_lock)
         {
+            if (_local.Active)   // a file started playing just now
+            {
+                if (relay is not null) QueueRelayCleanup(relay, graceful: false);
+                return false;
+            }
             previous = _publisher;
             previousRelay = _relay;
             _publisher = session;
@@ -200,6 +313,7 @@ public sealed class Engine : IRtmpHandler, IAsyncDisposable
             _uplink = null;
             if (_hls is not null) await _hls.DisposeAsync().ConfigureAwait(false);
             _hls = null;
+            await _local.DisposeAsync().ConfigureAwait(false);
             Task[] relayCleanups;
             lock (_lock) relayCleanups = [.. _relayCleanups];
             if (relayCleanups.Length > 0) await Task.WhenAll(relayCleanups).ConfigureAwait(false);

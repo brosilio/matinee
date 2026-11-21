@@ -35,7 +35,7 @@ const $ = (s) => document.querySelector(s);
 const gate = $('#gate'), gateForm = $('#gate form'), gateErr = $('#gate .err');
 const overlay = $('#overlay'), statsEl = $('#stats');
 
-let conn = null, player = null, chat = null, live = false, connState = 'idle';
+let conn = null, player = null, chat = null, live = false, offAirNote = '', connState = 'idle';
 
 $('#nick').value = store.get('nick') || '';
 $('#pass').value = store.get('pass', sessionStorage) || '';
@@ -86,6 +86,7 @@ function start(nick, pass) {
         case 'status':
           if (m.live && !live) player.reset();
           live = m.live;
+          offAirNote = m.note || '';
           $('#viewers').textContent = `${m.viewers} watching`;
           $('#viewers').title = (m.who || []).join(', ');
           updateOverlay();
@@ -114,7 +115,7 @@ function updateOverlay(detail) {
   if (connState === 'connecting') text = 'connecting…';
   else if (connState === 'reconnecting') text = 'reconnecting…';
   else if (connState === 'waiting') text = typeof detail === 'string' ? detail : 'waiting…';
-  else if (connState === 'open' && !live) text = 'waiting for the stream to start';
+  else if (connState === 'open' && !live) text = offAirNote || 'waiting for the stream to start';
   else if (connState === 'open' && player && !player.hasPicture) text = 'tuning in…';
   overlay.textContent = text;
   overlay.hidden = !text;

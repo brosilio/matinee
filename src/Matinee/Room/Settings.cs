@@ -49,6 +49,12 @@ public sealed record StreamSettings
     /// <summary>HLS output, for players we don't control (VRChat).</summary>
     public HlsSettings Hls { get; init; } = new();
 
+    /// <summary>Playing video files and URLs as the stream (see <see cref="Media.FilePlayer"/>).</summary>
+    public Media.PlaySettings Play { get; init; } = new();
+
+    /// <summary>Password for the admin API (<c>matinee_admin</c>). Null: no admin logins.</summary>
+    public string? AdminPassword { get; init; }
+
     /// <summary>Automatic low-bitrate re-encodes for viewers on slow links (see <see cref="Adaptive"/>).</summary>
     public Media.AdaptSettings Adapt { get; init; } = new();
 

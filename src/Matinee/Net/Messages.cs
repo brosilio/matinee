@@ -17,8 +17,8 @@ namespace Matinee.Net;
 /// </summary>
 public struct ClientMessage
 {
-    public string? T, Nick, Pass, Tok, X, K, Key;
-    public double C, A, B, Id, Kbps;
+    public string? T, Nick, Pass, Tok, X, K, Key, Op, Url, Title;
+    public double C, A, B, Id, Kbps, At;
     public bool HasA, HasB, On;
 
     public static bool TryParse(ReadOnlySpan<byte> json, out ClientMessage m)
@@ -42,6 +42,10 @@ public struct ClientMessage
                 else if (name.SequenceEqual("x"u8)) m.X = Str(ref r);
                 else if (name.SequenceEqual("k"u8)) m.K = Str(ref r);
                 else if (name.SequenceEqual("key"u8)) m.Key = Str(ref r);
+                else if (name.SequenceEqual("op"u8)) m.Op = Str(ref r);
+                else if (name.SequenceEqual("url"u8)) m.Url = Str(ref r);
+                else if (name.SequenceEqual("title"u8)) m.Title = Str(ref r);
+                else if (name.SequenceEqual("at"u8)) m.At = Num(ref r);
                 else if (name.SequenceEqual("id"u8)) m.Id = Num(ref r);
                 else if (name.SequenceEqual("kbps"u8)) m.Kbps = Num(ref r);
                 else if (name.SequenceEqual("c"u8)) m.C = Num(ref r);

@@ -153,6 +153,18 @@ public sealed class Viewer : IAdaptViewer
         try { _ = _cts.CancelAsync(); } catch (ObjectDisposedException) { }
     }
 
+    private byte[]? _goodbye;
+
+    /// <summary>An admin removed this viewer.</summary>
+    internal bool Removed { get; set; }
+
+    /// <summary>Kick, sending <paramref name="frame"/> (an error message the client won't reconnect after) first.</summary>
+    internal void Kick(string reason, byte[] frame)
+    {
+        Volatile.Write(ref _goodbye, frame);
+        Kick(reason);
+    }
+
     /// <summary>Restart media from the newest keyframe (e.g. the stream restarted).</summary>
     internal void ResetMedia()
     {
@@ -205,6 +217,7 @@ public sealed class Viewer : IAdaptViewer
                 try
                 {
                     using var t = new CancellationTokenSource(1000);
+                    if (Volatile.Read(ref _goodbye) is { } bye) await _stream.WriteAsync(bye, t.Token).ConfigureAwait(false);
                     await _stream.WriteAsync(WsFrame.Close(1000, KickReason), t.Token).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is IOException or System.Net.Sockets.SocketException or OperationCanceledException or ObjectDisposedException or NotSupportedException) { }

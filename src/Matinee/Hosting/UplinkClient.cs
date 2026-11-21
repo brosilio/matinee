@@ -47,6 +47,42 @@ internal sealed class UplinkClient : IAsyncDisposable
 
     public bool Connected { get { lock (_lock) return _session is not null; } }
 
+    private PlayerState? _player;
+
+    /// <summary>Home's player, as it last told us.</summary>
+    public PlayerState Player
+    {
+        get
+        {
+            lock (_lock)
+                return _session is null ? new PlayerState("unreachable", Error: "the home instance isn't connected", Where: "home")
+                    : _player ?? new PlayerState("idle", Where: "home");
+        }
+    }
+
+    /// <summary>Forward a playback command to home. Returns null once sent (home's answer comes in <see cref="Player"/>).</summary>
+    public string? Play(PlayCommand c)
+    {
+        Session? session;
+        lock (_lock) session = _session;
+        if (session is null) return "the home instance isn't connected";
+        var b = new System.Buffers.ArrayBufferWriter<byte>(256);
+        using (var w = new Utf8JsonWriter(b))
+        {
+            w.WriteStartObject();
+            w.WriteString("t", "play");
+            w.WriteString("op", c.Op);
+            if (c.Url is not null) w.WriteString("url", c.Url);
+            if (c.Title is not null) w.WriteString("title", c.Title);
+            w.WriteNumber("at", c.At);
+            w.WriteEndObject();
+        }
+        session.Send(Encoding.UTF8.GetString(b.WrittenSpan));
+        return null;
+    }
+
+    public string RedactedUrl => Redacted();
+
     public void Start() => _loop = LoopAsync();
 
     private sealed class Session(ClientWebSocket ws, ILogger log)
@@ -178,9 +214,10 @@ internal sealed class UplinkClient : IAsyncDisposable
 
     private void Control(Session session, ReadOnlySpan<byte> json)
     {
-        string? type = null;
+        string? type = null, note = null, state = null, title = null, error = null, source = null;
         bool? live = null;
         int id = 0;
+        double pos = 0, dur = double.NaN;
         try
         {
             var r = new Utf8JsonReader(json);
@@ -190,6 +227,13 @@ internal sealed class UplinkClient : IAsyncDisposable
                 if (r.ValueTextEquals("t")) { r.Read(); type = r.GetString(); }
                 else if (r.ValueTextEquals("live") || r.ValueTextEquals("on")) { r.Read(); live = r.TokenType == JsonTokenType.True; }
                 else if (r.ValueTextEquals("id")) { r.Read(); id = r.TryGetInt32(out var v) ? v : 0; }
+                else if (r.ValueTextEquals("x")) { r.Read(); note = Str(ref r); }
+                else if (r.ValueTextEquals("state")) { r.Read(); state = Str(ref r); }
+                else if (r.ValueTextEquals("title")) { r.Read(); title = Str(ref r); }
+                else if (r.ValueTextEquals("error")) { r.Read(); error = Str(ref r); }
+                else if (r.ValueTextEquals("source")) { r.Read(); source = Str(ref r); }
+                else if (r.ValueTextEquals("pos")) { r.Read(); pos = Num(ref r, 0); }
+                else if (r.ValueTextEquals("dur")) { r.Read(); dur = Num(ref r, double.NaN); }
             }
         }
         catch (JsonException) { return; }
@@ -200,7 +244,10 @@ internal sealed class UplinkClient : IAsyncDisposable
                 SetLive(live == true);
                 break;
             case "live":
-                SetLive(live == true);
+                SetLive(live == true, note);
+                break;
+            case "player":
+                lock (_lock) _player = new PlayerState(state ?? "idle", title, pos, dur, error, source ?? "none", "home");
                 break;
             case "failed":
                 lock (_lock) if (_remote.TryGetValue(id, out var e)) e.Encoder.MarkFailed();
@@ -208,11 +255,17 @@ internal sealed class UplinkClient : IAsyncDisposable
         }
     }
 
-    private void SetLive(bool on)
+    private static string? Str(ref Utf8JsonReader r) => r.TokenType == JsonTokenType.String ? r.GetString() : null;
+    private static double Num(ref Utf8JsonReader r, double otherwise) =>
+        r.TokenType == JsonTokenType.Number && r.TryGetDouble(out var d) && double.IsFinite(d) ? d : otherwise;
+
+    /// <summary>Follow home's stream starting and ending, with home's chat notice ("paused at 0:42:10").</summary>
+    private void SetLive(bool on, string? note = null)
     {
         if (on == _live) return;
         _live = on;
-        if (on) _room.StreamStarted(); else _room.StreamEnded();
+        if (note is { Length: > 300 }) note = note[..300];
+        if (on) _room.StreamStarted(note); else _room.StreamEnded(note);
     }
 
     private void Disconnected()
@@ -220,6 +273,7 @@ internal sealed class UplinkClient : IAsyncDisposable
         lock (_lock)
         {
             _session = null;
+            _player = null;
             foreach (var e in _remote.Values) e.Encoder.MarkFailed();
             _remote.Clear();
         }

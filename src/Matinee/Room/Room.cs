@@ -108,30 +108,54 @@ public sealed class Room : IFloorSink, IAsyncDisposable
         lock (_lock) return [Source.Label, .. _adapt.Renditions.Select(r => r.Label)];
     }
 
-    public void StreamStarted()
+    /// <summary>
+    /// Bumped on every start and end, so an observer polling <see cref="LiveState"/> (the uplink) can tell when it
+    /// missed an end-and-restart (a seek) between two looks.
+    /// </summary>
+    private long _liveGeneration;
+    private string? _liveNote;
+
+    /// <summary>Whether the stream is live, its generation, and the chat notice its last start or end posted.</summary>
+    internal (bool Live, long Generation, string? Note) LiveState()
     {
+        lock (_lock) return (Live, _liveGeneration, _liveNote);
+    }
+
+    /// <summary>
+    /// The source started (a publisher, a file, the uplink). <paramref name="note"/> is the chat notice: null for
+    /// the default, empty for none.
+    /// </summary>
+    public void StreamStarted(string? note = null)
+    {
+        note ??= "the stream is live";
         lock (_lock)
         {
             Live = true;
+            _liveGeneration++;
+            _liveNote = note;
             _adapt.StopAll(_viewers);
             ResetTimeline();
             foreach (var v in _viewers) v.ResetMedia();
             BroadcastLocked(StatusFrame());
             BroadcastLocked(TimelineFrame());
         }
-        Notice("the stream is live");
+        if (note.Length > 0) Notice(note);
     }
 
-    public void StreamEnded()
+    /// <summary>The source stopped. <paramref name="note"/>: as for <see cref="StreamStarted"/>.</summary>
+    public void StreamEnded(string? note = null)
     {
+        note ??= "the stream ended";
         lock (_lock)
         {
             Live = false;
+            _liveGeneration++;
+            _liveNote = note;
             _adapt.StopAll(_viewers);
             BroadcastLocked(StatusFrame());
         }
         Ring.Wake();
-        Notice("the stream ended");
+        if (note.Length > 0) Notice(note);
     }
 
     /// <summary>Where a viewer with no position starts: the keyframe nearest the playhead (or the newest one).</summary>
@@ -322,6 +346,38 @@ public sealed class Room : IFloorSink, IAsyncDisposable
         return null;
     }
 
+    /// <summary>One viewer, for the admin API.</summary>
+    public readonly record struct ViewerInfo(int Id, string Nick, string Remote, double JoinedAt, string Stream,
+        long Sent, long Dropped, double AheadMs);
+
+    public ViewerInfo[] Viewers()
+    {
+        lock (_lock)
+            return [.. _viewers.Select(v => new ViewerInfo(v.Id, v.Nick, v.Remote, v.JoinedAt, v.Rendition.Label,
+                v.FramesSent, v.FramesDropped, v.BufferedAheadMs))];
+    }
+
+    /// <summary>
+    /// Remove a viewer (the admin API). Their client shows the reason and stops reconnecting; they can come back by
+    /// taking a seat again.
+    /// </summary>
+    public bool Remove(int id, string? reason)
+    {
+        Viewer? v;
+        lock (_lock) v = _viewers.Find(x => x.Id == id);
+        if (v is null) return false;
+        byte[] f;
+        using (var j = JsonFrame.Start("error"))
+        {
+            j.W.WriteString("code"u8, "kicked");
+            j.W.WriteString("x"u8, string.IsNullOrWhiteSpace(reason) ? "an admin removed you from the room" : $"an admin removed you: {reason.Trim()}");
+            f = j.Finish();
+        }
+        v.Removed = true;
+        v.Kick("removed by an admin", f);
+        return true;
+    }
+
     private void Leave(Viewer v)
     {
         bool removed;
@@ -335,7 +391,7 @@ public sealed class Room : IFloorSink, IAsyncDisposable
         {
             _log.Info("viewer: left", new("nick", v.Nick), new("reason", v.KickReason ?? "closed"),
                 new("sent", v.FramesSent), new("dropped", v.FramesDropped), new("skips", (long)v.Skips));
-            Notice($"@{v.Nick} left");
+            Notice(v.Removed ? $"@{v.Nick} was removed by an admin" : $"@{v.Nick} left");
         }
     }
 
@@ -470,6 +526,8 @@ public sealed class Room : IFloorSink, IAsyncDisposable
     {
         using var j = JsonFrame.Start("status");
         j.W.WriteBoolean("live"u8, Live);
+        // Off air: why ("paused at 0:42:10", "finished playing ..."), for the player's overlay.
+        if (!Live && !string.IsNullOrEmpty(_liveNote)) j.W.WriteString("note"u8, _liveNote);
         j.W.WriteNumber("viewers"u8, _viewers.Count);
         j.W.WriteStartArray("who"u8);
         foreach (var v in _viewers) j.W.WriteStringValue(v.Nick);
