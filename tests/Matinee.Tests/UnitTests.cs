@@ -251,6 +251,11 @@ internal static class UnitTests
         {
             T.True(ClientMessage.TryParse("""{"t":"ping","c":12.5,"a":1000,"extra":{"x":[1]}}"""u8, out var m));
             T.Eq("ping", m.T); T.Eq(12.5, m.C); T.True(m.HasA); T.Eq(1000.0, m.A); T.False(m.HasB);
+            T.False(m.HasG);
+            T.True(ClientMessage.TryParse("""{"t":"ping","c":1,"g":7}"""u8, out m));
+            T.True(m.HasG); T.Eq(7.0, m.G);
+            T.True(ClientMessage.TryParse("""{"t":"hello","nick":"a","ua":"Mozilla/5.0","why":"connection stalled"}"""u8, out m));
+            T.Eq("Mozilla/5.0", m.Ua); T.Eq("connection stalled", m.Why);
             T.True(ClientMessage.TryParse("""{"t":"in","x":"hi there","k":"word"}"""u8, out m));
             T.Eq("hi there", m.X);
             T.False(ClientMessage.TryParse("""{"x":1}"""u8, out _));

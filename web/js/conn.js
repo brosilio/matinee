@@ -58,12 +58,15 @@ export class Connection {
     this.state = 'idle';
     this.backoff = BACKOFF_MIN;
     this.lastRx = 0;
+    this.lastTick = performance.now();
+    this.why = null;      // why the previous connection ended, told to the server in the next hello (its logs)
     this.stopped = false;
     this.timer = setInterval(() => this.tick(), PING_MS);
     window.addEventListener('online', () => this.reconnectNow());
     document.addEventListener('visibilitychange', () => {
-      // Background tabs get throttled timers; when we come back, check the connection at once.
-      if (!document.hidden) this.tick();
+      // Background tabs get throttled timers; when we come back, check the connection soon. Not at once: a page
+      // the browser froze (phone screen off) may still have messages queued that it hasn't handed us yet.
+      if (!document.hidden) setTimeout(() => this.tick(), 1000);
     });
   }
 
@@ -102,7 +105,9 @@ export class Connection {
     ws.onopen = () => {
       if (ws !== this.ws) return;
       this.lastRx = performance.now();
-      ws.send(JSON.stringify({ t: 'hello', ...this.hello() }));
+      const hello = { t: 'hello', ...this.hello() };
+      if (this.why) hello.why = this.why.slice(0, 100);
+      ws.send(JSON.stringify(hello));
     };
     ws.onmessage = (ev) => {
       if (ws !== this.ws) return;
@@ -128,6 +133,7 @@ export class Connection {
     switch (m.t) {
       case 'welcome':
         this.authed = true;
+        this.why = null;
         this.backoff = BACKOFF_MIN;
         this.clock.reset();
         this.setState('open', m);
@@ -152,6 +158,7 @@ export class Connection {
 
   scheduleReconnect(why) {
     if (this.stopped) return;
+    if (this.authed || !this.why) this.why = why;   // keep the first reason through a run of failed retries
     const wait = this.backoff * (0.75 + Math.random() * 0.5);
     this.backoff = Math.min(BACKOFF_MAX, this.backoff * 2);
     this.setState('reconnecting', why);
@@ -160,20 +167,31 @@ export class Connection {
 
   reconnectNow() {
     if (this.stopped) return;
+    if (this.ws && this.authed) this.why = 'the network changed';
     this.backoff = BACKOFF_MIN;
     if (this.ws) { try { this.ws.close(); } catch { } this.ws = null; }
     this.connect();
   }
 
   tick() {
+    const now = performance.now(), asleep = now - this.lastTick;
+    this.lastTick = now;
     if (!this.ws) return;
-    const silent = performance.now() - this.lastRx;
+    if (asleep > STALL_MS) {
+      // Our own timer didn't run for that long: the page was frozen or throttled (screen off, app switched), so
+      // the silence says nothing about the connection. Give it a fresh window to show it's alive.
+      this.lastRx = Math.max(this.lastRx, now - PING_MS);
+      this.slept = { at: now, ms: asleep };
+    }
+    const silent = now - this.lastRx;
     if (silent > STALL_MS) {
       // Dead or stalled connection: don't wait for TCP to notice.
       const ws = this.ws;
       this.ws = null;
       try { ws.close(); } catch { }
-      this.scheduleReconnect('connection stalled');
+      const s = this.slept;
+      this.scheduleReconnect(s && now - s.at < STALL_MS * 2
+        ? `stalled after the page slept ${Math.round(s.ms / 1000)}s` : 'connection stalled');
       return;
     }
     if (this.authed) this.ping();

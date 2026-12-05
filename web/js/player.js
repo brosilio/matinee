@@ -11,8 +11,12 @@
 
 const KIND_VIDEO = 1, KIND_AUDIO = 2, KIND_VCONFIG = 3, KIND_ACONFIG = 4;
 const MAX_QUEUED_FRAMES = 16;
-const MAX_VIDEO_CHUNKS = 4096, MAX_AUDIO_CHUNKS = 8192, MAX_AUDIO_BUFFERS = 256;
-const VIDEO_DECODE_AHEAD_MS = 250, AUDIO_DECODE_AHEAD_MS = 500, AUDIO_SCHEDULE_AHEAD_S = 0.1;
+const MAX_VIDEO_CHUNKS = 4096, MAX_AUDIO_CHUNKS = 8192, MAX_AUDIO_BUFFERS = 512;
+const VIDEO_DECODE_AHEAD_MS = 250;
+// Audio is handed to WebAudio up to a second ahead, so a busy main thread (a phone decoding 1080p, a garbage
+// collection, a throttled timer while the screen is off) doesn't leave the speaker with nothing to play.
+const AUDIO_DECODE_AHEAD_MS = 1500, AUDIO_SCHEDULE_AHEAD_S = 1.0;
+const AUDIO_TICK_MS = 100;
 const EXTRA_MARGIN_MS = 150;
 
 export class Player {
@@ -34,22 +38,36 @@ export class Player {
     this.adec = null; this.acfg = null;
     this.achunks = [];            // compressed audio waiting to approach the playhead
     this.audio = [];              // decoded AudioBuffers waiting for the short WebAudio scheduling horizon
-    this.sources = new Set();
-    this.actx = null; this.gain = null; this.nextAudio = 0;
+    this.sources = new Map();     // scheduled AudioBufferSourceNode -> its {ts, buf}, to re-time on a timeline change
+    this.actx = null; this.gain = null; this.nextAudio = 0; this.audioMap = NaN;
     this.volume = 1;
 
     this.lastRxTs = NaN;
-    this.stats = { rx: 0, decoded: 0, drawn: 0, late: 0, dropped: 0, audioLate: 0, bytes: 0, errors: 0 };
+    // audioGaps: times the speaker ran dry or the audio had to jump to stay in sync (what a listener hears as a drop).
+    // (audioGaps = audioUnderruns, the speaker ran dry, + audioResyncs, a jump to get back in sync.)
+    this.stats = { rx: 0, decoded: 0, drawn: 0, late: 0, dropped: 0, audioLate: 0, audioGaps: 0, audioUnderruns: 0,
+      audioResyncs: 0, bytes: 0, errors: 0 };
     this.onStats = null;
     this.hasPicture = false;
 
     this.raf = requestAnimationFrame(() => this.render());
+    // Audio also runs off a timer: requestAnimationFrame stops when the page is hidden or the screen is off.
+    this.audioTimer = setInterval(() => this.tickAudio(), AUDIO_TICK_MS);
+  }
+
+  /** Stop the render loop and audio timer, and silence what's scheduled. */
+  close() {
+    cancelAnimationFrame(this.raf);
+    clearInterval(this.audioTimer);
+    this.reset();
   }
 
   /** Must be called from a user gesture (the login click), or the browser keeps audio suspended. */
   unlockAudio() {
     if (!this.actx) {
-      this.actx = new AudioContext({ latencyHint: 'interactive' });
+      // 'playback': bigger device buffers, which phones need to play without underruns. The extra output latency
+      // doesn't hurt sync: scheduling subtracts outputLatency.
+      this.actx = new AudioContext({ latencyHint: 'playback' });
       this.gain = this.actx.createGain();
       this.gain.gain.value = this.volume;
       this.gain.connect(this.actx.destination);
@@ -66,10 +84,9 @@ export class Player {
     const changed = this.tl.w !== tl.w || this.tl.m !== tl.m || this.tl.r !== tl.r;
     this.tl = tl;
     if (changed) {
-      // WebAudio sources cannot be retimed after start. We schedule only 100 ms ahead, so discarding that tiny
-      // frontier gives pause/resume and 1.05x catch-up precise behaviour without holding decoded PCM for seconds.
-      this.stopAudioSources();
-      this.nextAudio = 0;
+      // WebAudio sources can't be retimed after start: take back what's scheduled and schedule it again on the new
+      // timeline (pause, resume, 1.05x catch-up). A chunk that already started resumes where the new timeline says.
+      this.requeueAudio();
     }
   }
 
@@ -289,8 +306,7 @@ export class Player {
   render() {
     this.raf = requestAnimationFrame(() => this.render());
     this.pumpVideo();
-    this.pumpAudio();
-    this.scheduleAudio();
+    this.tickAudio();
     if (!this.frames.length) return;
     const ph = this.playhead();
     // The newest frame that is due; everything before it is stale.
@@ -313,6 +329,11 @@ export class Player {
   }
 
   // ---- Audio ----
+
+  tickAudio() {
+    this.pumpAudio();
+    this.scheduleAudio();
+  }
 
   configAudio(c) {
     if (!c || !('AudioDecoder' in window)) return;
@@ -384,11 +405,8 @@ export class Player {
     if (!actx || actx.state !== 'running') { ad.close(); return; }
     const n = ad.numberOfFrames, ch = ad.numberOfChannels, rate = ad.sampleRate;
     const buf = actx.createBuffer(ch, n, rate);
-    for (let c = 0; c < ch; c++) {
-      const dst = new Float32Array(n);
-      ad.copyTo(dst, { planeIndex: c, format: 'f32-planar' });
-      buf.copyToChannel(dst, c);
-    }
+    // Straight into the buffer's own channel arrays: no garbage per frame (GC pauses are audible on phones).
+    for (let c = 0; c < ch; c++) ad.copyTo(buf.getChannelData(c), { planeIndex: c, format: 'f32-planar' });
     const ts = ad.timestamp / 1000;
     ad.close();
 
@@ -406,17 +424,23 @@ export class Player {
     if (!actx || actx.state !== 'running') return;
     const r = this.tl.r;
     if (r <= 0) return;                                      // room is paused
+    const ctxNow = actx.currentTime;
+    const serverNow = this.clock.now(), ph = this.playhead(serverNow);
+    const map = this.audioClock(actx, serverNow);
     while (this.audio.length) {
       const { ts, buf } = this.audio[0];
-      const ctxNow = actx.currentTime;
-      const lat = actx.outputLatency || actx.baseLatency || 0;
-      const ideal = ctxNow + (ts - this.playhead()) / 1000 / r - lat;
+      // The context time at which the speaker should be playing media time ts.
+      const ideal = map + (serverNow + (ts - ph) / r) / 1000;
       if (ideal > ctxNow + AUDIO_SCHEDULE_AHEAD_S) break;
       this.audio.shift();
 
       const dur = buf.duration / r;
       // Keep consecutive chunks back to back (no clicks) unless we're off by more than 40 ms.
-      let start = this.nextAudio && Math.abs(ideal - this.nextAudio) < 0.04 ? this.nextAudio : ideal;
+      const continuing = this.nextAudio && Math.abs(ideal - this.nextAudio) < 0.04;
+      // Audio was playing and this chunk doesn't follow on from it: a listener hears that.
+      if (this.nextAudio && this.nextAudio < ctxNow) { this.stats.audioUnderruns++; this.stats.audioGaps++; }
+      else if (this.nextAudio && !continuing) { this.stats.audioResyncs++; this.stats.audioGaps++; }
+      let start = continuing ? this.nextAudio : ideal;
       let offset = 0;
       if (start < ctxNow + 0.005) {
         offset = (ctxNow + 0.005 - start) * r;
@@ -428,17 +452,50 @@ export class Player {
       src.playbackRate.value = r;
       src.connect(this.gain);
       src.onended = () => this.sources.delete(src);
-      this.sources.add(src);
+      this.sources.set(src, { ts, buf });
       src.start(start, offset);
       this.nextAudio = start + dur - offset / r;
     }
   }
 
+  /**
+   * The audio context's clock relative to the server clock, in seconds: context time = map + serverMs / 1000, for
+   * the sample coming out of the speaker. Smoothed: a phone's audio clock advances in coarse steps (one per device
+   * buffer, tens of milliseconds with 'playback' latency), and taken raw that jitter looks like being out of sync,
+   * which makes the scheduler jump (an audible drop) several times a second.
+   */
+  audioClock(actx, serverNow) {
+    let m;
+    const out = actx.getOutputTimestamp?.();
+    if (out && out.contextTime > 0 && out.performanceTime > 0) {
+      // What the device says is playing, and when: no latency estimate needed.
+      m = out.contextTime - (out.performanceTime + (serverNow - performance.now())) / 1000;
+    } else {
+      m = actx.currentTime - (actx.outputLatency || actx.baseLatency || 0) - serverNow / 1000;
+    }
+    // Follow slowly (clock drift, the server clock slewing); jump only for a real discontinuity (the context was
+    // suspended, the output device changed).
+    if (!Number.isFinite(this.audioMap) || Math.abs(m - this.audioMap) > 0.15) this.audioMap = m;
+    else this.audioMap += (m - this.audioMap) * 0.03;
+    return this.audioMap;
+  }
+
   stopAudioSources() {
-    for (const src of this.sources) {
+    for (const src of this.sources.keys()) {
+      src.onended = null;
       try { src.stop(); } catch { }
     }
     this.sources.clear();
+  }
+
+  /** Unschedule everything not yet finished and put it back in the queue, to be scheduled on the current timeline. */
+  requeueAudio() {
+    const back = [...this.sources.values()];
+    this.stopAudioSources();
+    this.nextAudio = 0;
+    if (!back.length) return;
+    this.audio = back.concat(this.audio).sort((a, b) => a.ts - b.ts);
+    while (this.audio.length > MAX_AUDIO_BUFFERS) { this.audio.shift(); this.stats.audioLate++; }
   }
 }
 

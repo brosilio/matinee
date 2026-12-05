@@ -8,18 +8,20 @@ namespace Matinee.Net;
 /// fixed, small set, read without reflection.
 ///
 /// <list type="bullet">
-/// <item><c>{"t":"hello","nick":"..","pass":"..","tok":".."}</c>: first message. tok is a per-tab random token
-/// so a reconnecting client can take over its own stale connection's nick.</item>
-/// <item><c>{"t":"ping","c":clientMs,"a":lastMediaTs,"b":bufferedAheadMs}</c>: clock sync, ack and health.</item>
+/// <item><c>{"t":"hello","nick":"..","pass":"..","tok":"..","ua":"..","why":".."}</c>: first message. tok is a
+/// per-tab random token so a reconnecting client can take over its own stale connection's nick; ua (the browser)
+/// and why (how the client's previous connection ended) are only logged.</item>
+/// <item><c>{"t":"ping","c":clientMs,"a":lastMediaTs,"b":bufferedAheadMs,"g":audioGaps}</c>: clock sync, ack and
+/// health. g counts the audio drops the client has heard since its page loaded.</item>
 /// <item><c>{"t":"type","on":true}</c>: typing indicator.</item>
 /// <item><c>{"t":"in","x":"current input","k":"word"|"edit"|"send"}</c>: chat input (see Floor).</item>
 /// </list>
 /// </summary>
 public struct ClientMessage
 {
-    public string? T, Nick, Pass, Tok, X, K, Key, Op, Url, Title;
-    public double C, A, B, Id, Kbps, At;
-    public bool HasA, HasB, On;
+    public string? T, Nick, Pass, Tok, X, K, Key, Op, Url, Title, Ua, Why;
+    public double C, A, B, G, Id, Kbps, At;
+    public bool HasA, HasB, HasG, On;
 
     public static bool TryParse(ReadOnlySpan<byte> json, out ClientMessage m)
     {
@@ -39,6 +41,8 @@ public struct ClientMessage
                 else if (name.SequenceEqual("nick"u8)) m.Nick = Str(ref r);
                 else if (name.SequenceEqual("pass"u8)) m.Pass = Str(ref r);
                 else if (name.SequenceEqual("tok"u8)) m.Tok = Str(ref r);
+                else if (name.SequenceEqual("ua"u8)) m.Ua = Str(ref r);
+                else if (name.SequenceEqual("why"u8)) m.Why = Str(ref r);
                 else if (name.SequenceEqual("x"u8)) m.X = Str(ref r);
                 else if (name.SequenceEqual("k"u8)) m.K = Str(ref r);
                 else if (name.SequenceEqual("key"u8)) m.Key = Str(ref r);
@@ -51,6 +55,7 @@ public struct ClientMessage
                 else if (name.SequenceEqual("c"u8)) m.C = Num(ref r);
                 else if (name.SequenceEqual("a"u8)) { m.A = Num(ref r); m.HasA = r.TokenType == JsonTokenType.Number; }
                 else if (name.SequenceEqual("b"u8)) { m.B = Num(ref r); m.HasB = r.TokenType == JsonTokenType.Number; }
+                else if (name.SequenceEqual("g"u8)) { m.G = Num(ref r); m.HasG = r.TokenType == JsonTokenType.Number; }
                 else if (name.SequenceEqual("on"u8)) m.On = r.TokenType == JsonTokenType.True;
             }
             return false;

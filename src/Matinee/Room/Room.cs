@@ -219,7 +219,7 @@ public sealed class Room : IFloorSink, IAsyncDisposable
                 await RefuseAsync(stream, "nick", "pick a nick: 1-24 letters, digits, _ or -", ct).ConfigureAwait(false);
                 return;
             }
-            string? err = Join(v, nick, hello.Tok);
+            string? err = Join(v, nick, hello.Tok, hello.Ua, hello.Why);
             if (err is not null)
             {
                 await RefuseAsync(stream, err == "full" ? "full" : "nick", err == "full" ? "the room is full" : "that nick is taken", ct).ConfigureAwait(false);
@@ -291,6 +291,12 @@ public sealed class Room : IFloorSink, IAsyncDisposable
         return CryptographicOperations.FixedTimeEquals(a, b);
     }
 
+    private static string Clip(string s, int max)
+    {
+        s = s.Trim();
+        return s.Length <= max ? s : s[..max] + "…";
+    }
+
     internal static string? ValidNick(string? nick)
     {
         if (nick is null) return null;
@@ -301,7 +307,7 @@ public sealed class Room : IFloorSink, IAsyncDisposable
         return nick;
     }
 
-    private string? Join(Viewer v, string nick, string? token)
+    private string? Join(Viewer v, string nick, string? token, string? ua = null, string? why = null)
     {
         Viewer? replaced = null;
         lock (_lock)
@@ -340,7 +346,11 @@ public sealed class Room : IFloorSink, IAsyncDisposable
             v.Send(FloorFrame());
         }
         replaced?.Kick("replaced by a new connection");
-        _log.Info("viewer: joined", new("nick", nick), new("remote", v.Remote), new("viewers", (long)ViewerCount));
+        // ua and why come from the client: only logged, cut short.
+        var fields = new List<LogField> { new("nick", nick), new("remote", v.Remote), new("viewers", (long)ViewerCount) };
+        if (!string.IsNullOrWhiteSpace(why)) fields.Add(new("previous", Clip(why, 100)));
+        if (!string.IsNullOrWhiteSpace(ua)) fields.Add(new("ua", Clip(ua, 200)));
+        _log.Info("viewer: joined", [.. fields]);
         if (replaced is null) Notice($"@{nick} joined");
         lock (_lock) BroadcastLocked(StatusFrame());
         return null;
@@ -348,13 +358,13 @@ public sealed class Room : IFloorSink, IAsyncDisposable
 
     /// <summary>One viewer, for the admin API.</summary>
     public readonly record struct ViewerInfo(int Id, string Nick, string Remote, double JoinedAt, string Stream,
-        long Sent, long Dropped, double AheadMs);
+        long Sent, long Dropped, double AheadMs, long AudioGaps);
 
     public ViewerInfo[] Viewers()
     {
         lock (_lock)
             return [.. _viewers.Select(v => new ViewerInfo(v.Id, v.Nick, v.Remote, v.JoinedAt, v.Rendition.Label,
-                v.FramesSent, v.FramesDropped, v.BufferedAheadMs))];
+                v.FramesSent, v.FramesDropped, v.BufferedAheadMs, v.AudioGaps))];
     }
 
     /// <summary>
@@ -390,7 +400,8 @@ public sealed class Room : IFloorSink, IAsyncDisposable
         if (removed)
         {
             _log.Info("viewer: left", new("nick", v.Nick), new("reason", v.KickReason ?? "closed"),
-                new("sent", v.FramesSent), new("dropped", v.FramesDropped), new("skips", (long)v.Skips));
+                new("sent", v.FramesSent), new("dropped", v.FramesDropped), new("skips", (long)v.Skips),
+                new("audio_gaps", v.AudioGaps));
             Notice(v.Removed ? $"@{v.Nick} was removed by an admin" : $"@{v.Nick} left");
         }
     }
@@ -402,6 +413,7 @@ public sealed class Room : IFloorSink, IAsyncDisposable
             case "ping":
             {
                 if (m.HasA) v.Ack(m.A);
+                if (m.HasG) v.AudioGaps = (long)Math.Clamp(m.G, 0, 1e12);
                 if (m.HasA && m.HasB)
                 {
                     v.BufferedAheadMs = Math.Clamp(m.B, -60_000, 600_000);

@@ -66,6 +66,9 @@ public sealed class Viewer : IAdaptViewer
     public double BufferedAheadMs { get; internal set; } = double.NaN;
     internal double BufferReportAt { get; set; } = double.NegativeInfinity;
 
+    /// <summary>Audio drops the client says it has heard since its page loaded (from its pings).</summary>
+    public long AudioGaps { get; internal set; }
+
     /// <summary>
     /// Sync mode ignores this viewer's buffer reports until then. A viewer that just joined (or whose media just
     /// restarted) starts with an empty buffer; that's filling up, not falling behind, and mustn't pause the room.

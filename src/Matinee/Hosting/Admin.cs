@@ -275,6 +275,7 @@ internal static class AdminApi
             w.WriteNumber("sent"u8, v.Sent);
             w.WriteNumber("dropped"u8, v.Dropped);
             if (double.IsFinite(v.AheadMs)) w.WriteNumber("ahead"u8, Math.Round(v.AheadMs)); else w.WriteNull("ahead"u8);
+            w.WriteNumber("gaps"u8, v.AudioGaps);
             w.WriteEndObject();
         }
         w.WriteEndArray();

@@ -263,6 +263,7 @@ function render(s) {
       `@${v.nick}`, v.remote, ago(v.for), v.stream,
       `${dropPct.toFixed(dropPct < 10 ? 1 : 0)}%`,
       v.ahead == null ? '–' : `${(v.ahead / 1000).toFixed(1)}s`,
+      String(v.gaps ?? 0),
     ];
     cells.forEach((text, i) => {
       const td = document.createElement('td');

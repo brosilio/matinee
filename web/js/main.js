@@ -61,7 +61,8 @@ function start(nick, pass) {
   if (!chat) chat = new Chat($('#chat'), (m) => conn && conn.send(m));
 
   conn?.stop();
-  conn = new Connection(serverUrl(), () => ({ nick, pass, tok: token() }), {
+  // ua: for the server's log, so problems on one kind of device can be told apart.
+  conn = new Connection(serverUrl(), () => ({ nick, pass, tok: token(), ua: navigator.userAgent.slice(0, 200) }), {
     onState: (s, detail) => {
       connState = s;
       if (s === 'open') {
@@ -72,9 +73,11 @@ function start(nick, pass) {
         player.reset();
         chat.input.focus();
       }
+      wakeLock.want(s === 'open' || s === 'reconnecting');
       updateOverlay(detail);
     },
     onFatal: (code, text) => {
+      wakeLock.want(false);
       gate.hidden = false;
       gateErr.textContent = text;
       player.reset();
@@ -100,15 +103,42 @@ function start(nick, pass) {
     },
     onBinary: (buf) => player.onBinary(buf),
     pingExtra: () => {
-      const a = player.lastRxTs;
-      if (!Number.isFinite(a)) return {};
+      const a = player.lastRxTs, g = player.stats.audioGaps;
+      if (!Number.isFinite(a)) return { g };
       // Ack immediately, but don't drive the shared sync policy until this tab has a valid server clock.
-      return conn.clock.synced ? { a, b: Math.round(player.bufferedAhead()) } : { a };
+      return conn.clock.synced ? { a, b: Math.round(player.bufferedAhead()), g } : { a, g };
     },
   });
   player.clock = conn.clock;
   conn.start();
 }
+
+// Keep a phone's screen on while watching: a canvas doesn't, the way a playing <video> would, and a phone that
+// sleeps freezes the page (no picture, no sound, a reconnect on waking).
+const wakeLock = {
+  wanted: false, lock: null, pending: false,
+  want(on) {
+    this.wanted = on;
+    if (on) this.take();
+    else if (this.lock) { this.lock.release().catch(() => { }); this.lock = null; }
+  },
+  async take() {
+    if (!this.wanted || this.lock || this.pending || document.hidden || !navigator.wakeLock) return;
+    this.pending = true;
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      lock.addEventListener('release', () => { if (this.lock === lock) this.lock = null; });
+      this.lock = lock;
+      if (!this.wanted) this.want(false);
+    } catch {
+      // Refused (battery saver, no user gesture yet): try again on the next state change or click.
+    } finally {
+      this.pending = false;
+    }
+  },
+};
+// The browser drops the lock whenever the page is hidden; take it back when we're visible again.
+document.addEventListener('visibilitychange', () => wakeLock.take());
 
 function updateOverlay(detail) {
   let text = '';
@@ -130,7 +160,8 @@ setInterval(() => {
   statsEl.textContent =
     `rtt ${conn.clock.rtt.toFixed(0)}ms · ahead ${player.bufferedAhead().toFixed(0)}ms · extra delay ${player.extra.toFixed(0)}ms\n` +
     `stream ${player.tier || 'source'}\n` +
-    `frames rx ${s.rx} decoded ${s.decoded} drawn ${s.drawn} late ${s.late} dropped ${s.dropped} audio-late ${s.audioLate} errors ${s.errors}\n` +
+    `frames rx ${s.rx} decoded ${s.decoded} drawn ${s.drawn} late ${s.late} dropped ${s.dropped} errors ${s.errors}\n` +
+    `audio late ${s.audioLate} · gaps ${s.audioGaps} (ran dry ${s.audioUnderruns}, resynced ${s.audioResyncs})\n` +
     `${(s.bytes / 1048576).toFixed(1)} MiB`;
 }, 500);
 
@@ -145,4 +176,4 @@ $('#volume').addEventListener('input', (e) => {
   store.set('vol', String(v));
   player?.setVolume(v);
 });
-document.addEventListener('click', () => player?.unlockAudio());
+document.addEventListener('click', () => { player?.unlockAudio(); wakeLock.take(); });
